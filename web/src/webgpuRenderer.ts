@@ -8,9 +8,26 @@ import hairWgsl from './shaders/hair.wgsl?raw';
 import meshWgsl from './shaders/mesh.wgsl?raw';
 import shadowWgsl from './shaders/shadow.wgsl?raw';
 import xpbdWgsl from './shaders/xpbd.wgsl?raw';
-import type { FinishParams, GroomBuffers, LoadedMesh, ShaderParams, XpbdParams } from './types';
+import type { FinishParams, GroomWithPreview, LoadedMesh, PreviewBudget, ShaderParams, XpbdParams } from './types';
 
 const MAX_CHILDREN = 5;
+const PARENT_POINT_BYTES = 64;
+const SHADE_POINT_BYTES = 48;
+const LINK_BYTES = 16;
+const CURVE_BYTES = 16;
+const FINISH_WORK_BYTES = 48;
+const EVAL_POINT_BYTES = 16;
+const SKIN_BIND_BYTES = 32;
+const GUIDE_STATION_BYTES = 32;
+const DENSITY_BUCKETS = 101;
+
+function densityBucket(density: number): number {
+  return Math.max(0, Math.min(100, Math.round(density * 100)));
+}
+
+function mappedBufferSize(bytes: number, minBytes = 16): number {
+  return Math.max(minBytes, Math.ceil(bytes / 4) * 4);
+}
 const SHADOW_MAP_SIZE = 2048;
 const AO_GRID_SIZE = 64;
 const AO_VOXEL_COUNT = AO_GRID_SIZE * AO_GRID_SIZE * AO_GRID_SIZE;
@@ -88,10 +105,13 @@ function interleavePosNormal(positions: Float32Array, normals: Float32Array): Fl
   return out;
 }
 
+function wireTriangleStep(triangleCount: number): number {
+  return Math.max(1, Math.ceil(triangleCount / 100_000));
+}
+
 function buildWireIndices(indices: Int32Array): Uint32Array {
   const triCount = indices.length / 3;
-  const maxWireTris = 100_000;
-  const step = triCount > maxWireTris ? Math.ceil(triCount / maxWireTris) : 1;
+  const step = wireTriangleStep(triCount);
   const sampled = Math.ceil(triCount / step);
   const out = new Uint32Array(sampled * 6);
   let o = 0;
@@ -191,9 +211,11 @@ interface MeshGpu {
 
 interface GroomGpu {
   pointCount: number;
-  curveCount: number;
   stripIndexCount: number;
   densityIndexCounts: Uint32Array;
+  densityPointCounts: Uint32Array;
+  densityCurveCounts: Uint32Array;
+  preparedPointCount: number;
   maxChildrenSupported: number;
   pointsInBuf: GPUBuffer;
   shadePtsBuf: GPUBuffer;
@@ -983,10 +1005,14 @@ export class WebGPUGroomRenderer {
     const g = mkMeshUbo(); this.guideUniformBuf = g.buf; this.guideBindGroup = g.bg;
   }
 
-  private createBufferFromData(data: ArrayBufferView, usage: GPUBufferUsageFlags): GPUBuffer {
-    const byteSize = Math.max(16, Math.ceil(data.byteLength / 4) * 4);
-    const buf = this.device.createBuffer({
-      size: byteSize,
+  private createBufferFromData(
+    data: ArrayBufferView,
+    usage: GPUBufferUsageFlags,
+    minBytes = 16,
+    allocate = (descriptor: GPUBufferDescriptor) => this.device.createBuffer(descriptor),
+  ): GPUBuffer {
+    const buf = allocate({
+      size: mappedBufferSize(data.byteLength, minBytes),
       usage: usage | GPUBufferUsage.COPY_DST,
       mappedAtCreation: true,
     });
@@ -1002,6 +1028,7 @@ export class WebGPUGroomRenderer {
     indices: Int32Array,
     baseColor: [number, number, number],
     authoredNormals?: Float32Array | null,
+    upload = this.createBufferFromData.bind(this),
   ): MeshGpu {
     const normals =
       authoredNormals && authoredNormals.length === positions.length
@@ -1012,10 +1039,10 @@ export class WebGPUGroomRenderer {
     for (let i = 0; i < indices.length; i++) u32Idx[i] = indices[i];
     const wireIdx = buildWireIndices(indices);
     return {
-      vertexBuffer: this.createBufferFromData(interleaved, GPUBufferUsage.VERTEX),
-      indexBuffer: this.createBufferFromData(u32Idx, GPUBufferUsage.INDEX),
+      vertexBuffer: upload(interleaved, GPUBufferUsage.VERTEX),
+      indexBuffer: upload(u32Idx, GPUBufferUsage.INDEX),
       indexCount: u32Idx.length,
-      wireIndexBuffer: this.createBufferFromData(wireIdx, GPUBufferUsage.INDEX),
+      wireIndexBuffer: upload(wireIdx, GPUBufferUsage.INDEX),
       wireIndexCount: wireIdx.length,
       baseColor,
     };
@@ -1032,22 +1059,26 @@ export class WebGPUGroomRenderer {
     }
   }
 
+  private destroyGroomGpu(groom: GroomGpu): void {
+    groom.pointsInBuf.destroy();
+    groom.shadePtsBuf.destroy();
+    groom.linksBuf.destroy();
+    groom.curvesBuf.destroy();
+    groom.workBufA.destroy();
+    groom.workBufB.destroy();
+    groom.evalPtsBuf.destroy();
+    groom.stripIndexBuf.destroy();
+    groom.guideRestBuf.destroy();
+    groom.guideStateBuf.destroy();
+    groom.guidePoseBuf.destroy();
+    groom.skinBindBuf.destroy();
+    groom.guideLineBuf.destroy();
+    this.destroyMeshGpu(groom.scalp);
+  }
+
   clearGroom(): void {
     if (!this.groomGpu) return;
-    this.groomGpu.pointsInBuf.destroy();
-    this.groomGpu.shadePtsBuf.destroy();
-    this.groomGpu.linksBuf.destroy();
-    this.groomGpu.curvesBuf.destroy();
-    this.groomGpu.workBufA.destroy();
-    this.groomGpu.workBufB.destroy();
-    this.groomGpu.evalPtsBuf.destroy();
-    this.groomGpu.stripIndexBuf.destroy();
-    this.groomGpu.guideRestBuf.destroy();
-    this.groomGpu.guideStateBuf.destroy();
-    this.groomGpu.guidePoseBuf.destroy();
-    this.groomGpu.skinBindBuf.destroy();
-    this.groomGpu.guideLineBuf.destroy();
-    this.destroyMeshGpu(this.groomGpu.scalp);
+    this.destroyGroomGpu(this.groomGpu);
     this.groomGpu = null;
     this.markActive(1200);
   }
@@ -1127,32 +1158,159 @@ export class WebGPUGroomRenderer {
     this.markActive(1500);
   }
 
-  setGroom(groom: GroomBuffers): void {
-    this.solveVisActive = false;
-    this.clearGroom();
+  getPreviewBudget(): PreviewBudget {
+    const { maxBufferSize, maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension } = this.device.limits;
+    const perBindingBytes = Math.min(maxBufferSize, maxStorageBufferBindingSize);
+    const maxPoints = Math.min(
+      2_400_000,
+      Math.floor(perBindingBytes / Math.max(PARENT_POINT_BYTES, MAX_CHILDREN * EVAL_POINT_BYTES)),
+      // Each curve has at least two points. Finish dispatches 64 curves per group.
+      maxComputeWorkgroupsPerDimension * 64 * 2,
+    );
+    const mib = 1024 * 1024;
+    return { maxPoints, maxPackedBytes: Math.min(384 * mib, maxPoints * 192 + 3 * mib) };
+  }
 
-    // All GPU packing & density sorting already ran in C++20 SIMD inside WASM!
+  async setGroom(groom: GroomWithPreview, isCurrent: () => boolean): Promise<boolean> {
+    const device = this.device;
+    const stagedBuffers: GPUBuffer[] = [];
+    const allocate = (descriptor: GPUBufferDescriptor): GPUBuffer => {
+      const buffer = device.createBuffer(descriptor);
+      stagedBuffers.push(buffer);
+      return buffer;
+    };
+    const filters = ['validation', 'out-of-memory', 'internal'] as const;
+    for (const filter of filters) device.pushErrorScope(filter);
+    let next: GroomGpu | undefined;
+    let stagingError: unknown;
+    try {
+      next = this.stageGroom(groom, allocate);
+    } catch (error) {
+      stagingError = error;
+    }
+    let committed = false;
+    try {
+      // Pop synchronously so frame rendering cannot submit into these scopes.
+      const errors = await Promise.all(filters.map(() => device.popErrorScope()));
+      if (!isCurrent()) return false;
+      const error = errors.find((candidate) => candidate !== null);
+      if (error) throw new Error(`WebGPU preview allocation failed: ${error.message}`);
+      if (stagingError) throw stagingError;
+      if (!next) throw new Error('WebGPU preview staging failed.');
+      const previous = this.groomGpu;
+      this.groomGpu = next;
+      committed = true;
+      if (previous) this.destroyGroomGpu(previous);
+    } finally {
+      if (!committed) for (const buffer of stagedBuffers) buffer.destroy();
+    }
+
+    this.solveVisActive = false;
+    const f = next.frontDir;
+    this.camAzimuth = Math.atan2(f[1], f[0]) + 0.42;
+    this.camElevation = 0.16;
+    this.baseCamAzimuth = this.camAzimuth;
+    this.baseCamElevation = this.camElevation;
+    this.headPivot.fromArray(groom.headCenter);
+    this.headForward.fromArray(f);
+    this.headSide.crossVectors(this.up, this.headForward);
+    this.resetMotion();
+    this.dispatchXpbdResetAndFinish(true);
+    this.shadowDirty = true;
+    this.aoDirty = true;
+    this.emitCamera();
+    this.markActive(1800);
+    return true;
+  }
+
+  private stageGroom(groom: GroomWithPreview, allocate: (desc: GPUBufferDescriptor) => GPUBuffer): GroomGpu {
     const gp = groom.gpu;
     const ptCount = gp.pointCount;
-    const pointsInBuf = this.createBufferFromData(gp.parentPts, GPUBufferUsage.STORAGE);
-    const shadePtsBuf = this.createBufferFromData(gp.shadePts, GPUBufferUsage.STORAGE);
-    const linksBuf = this.createBufferFromData(gp.links, GPUBufferUsage.STORAGE);
-    const curvesBuf = this.createBufferFromData(gp.curvesMeta, GPUBufferUsage.STORAGE);
-    const stripIndexBuf = this.createBufferFromData(gp.stripIndices, GPUBufferUsage.INDEX);
-
     const xpbdGuideCount = gp.xpbdGuideCount;
-    const guideRestBuf = gp.xpbdGuides.byteLength > 0
-      ? this.createBufferFromData(gp.xpbdGuides, GPUBufferUsage.STORAGE)
-      : this.device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE });
-    const guideStateBuf = this.device.createBuffer({
-      size: Math.max(32, xpbdGuideCount * GUIDE_KNOTS * 32),
-      usage: GPUBufferUsage.STORAGE,
-    });
-    const guidePoseBuf = this.device.createBuffer({
-      size: Math.max(32, xpbdGuideCount * (GUIDE_KNOTS + 1) * 32),
-      usage: GPUBufferUsage.STORAGE,
-    });
-    const skinBindBuf = this.createBufferFromData(gp.xpbdSkinBinds, GPUBufferUsage.STORAGE);
+    const { maxBufferSize, maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension } = this.device.limits;
+    const storageLimit = Math.min(maxBufferSize, maxStorageBufferBindingSize);
+    const parentBytes = ptCount * PARENT_POINT_BYTES;
+    const shadeBytes = ptCount * SHADE_POINT_BYTES;
+    const linkBytes = ptCount * LINK_BYTES;
+    const curveBytes = gp.curveCount * CURVE_BYTES;
+    const skinBytes = ptCount * SKIN_BIND_BYTES;
+    const guideBytes = xpbdGuideCount * GUIDE_KNOTS * GUIDE_STATION_BYTES;
+    const guideStateBytes = Math.max(GUIDE_STATION_BYTES, guideBytes);
+    const guidePoseBytes = Math.max(GUIDE_STATION_BYTES, xpbdGuideCount * (GUIDE_KNOTS + 1) * GUIDE_STATION_BYTES);
+    const workBytes = Math.max(FINISH_WORK_BYTES, ptCount * FINISH_WORK_BYTES);
+    const maxChildrenSupported = Math.min(MAX_CHILDREN,
+      Math.floor(storageLimit / Math.max(EVAL_POINT_BYTES, ptCount * EVAL_POINT_BYTES)));
+    const evalBytes = Math.max(EVAL_POINT_BYTES, ptCount * maxChildrenSupported * EVAL_POINT_BYTES);
+    if (maxChildrenSupported < 1 || Math.ceil(ptCount / 256) > maxComputeWorkgroupsPerDimension ||
+        Math.ceil(gp.curveCount / 64) > maxComputeWorkgroupsPerDimension ||
+        Math.ceil(xpbdGuideCount / GUIDE_GROUP_SIZE) > maxComputeWorkgroupsPerDimension) {
+      throw new Error('Groom preview exceeds the WebGPU compute or evaluated point limits.');
+    }
+    if (gp.parentPts.byteLength !== parentBytes || gp.shadePts.byteLength !== shadeBytes ||
+        gp.links.byteLength !== linkBytes || gp.curvesMeta.byteLength !== curveBytes ||
+        gp.xpbdSkinBinds.byteLength !== skinBytes || gp.xpbdGuides.byteLength !== guideBytes ||
+        gp.stripIndices.length !== gp.stripIndexCount || gp.guideLines.length % 6 !== 0 ||
+        gp.densityIndexCounts.length !== DENSITY_BUCKETS ||
+        groom.scalpPositions.length !== groom.scalpVertexCount * 3 ||
+        groom.scalpIndices.length !== groom.scalpTriangleCount * 3) {
+      throw new Error('Groom preview payload does not match the WebGPU buffer layout.');
+    }
+    const wireCount = Math.ceil(groom.scalpTriangleCount / wireTriangleStep(groom.scalpTriangleCount)) * 6;
+    const storageSizes = {
+      parent: mappedBufferSize(parentBytes, PARENT_POINT_BYTES), shade: mappedBufferSize(shadeBytes, SHADE_POINT_BYTES),
+      links: mappedBufferSize(linkBytes, LINK_BYTES), curves: mappedBufferSize(curveBytes, CURVE_BYTES),
+      skin: mappedBufferSize(skinBytes, SKIN_BIND_BYTES), guideRest: guideStateBytes,
+      guideState: guideStateBytes, guidePose: guidePoseBytes, workA: workBytes, workB: workBytes, evaluated: evalBytes,
+    };
+    const otherSizes = {
+      strip: mappedBufferSize(gp.stripIndices.byteLength), guideLines: mappedBufferSize(gp.guideLines.byteLength),
+      scalpVertices: mappedBufferSize(groom.scalpVertexCount * 24),
+      scalpIndices: mappedBufferSize(groom.scalpIndices.byteLength), scalpWire: mappedBufferSize(wireCount * 4),
+    };
+    const checkSizes = (sizes: Record<string, number>, limit: number) => {
+      for (const [label, bytes] of Object.entries(sizes)) {
+        if (!Number.isSafeInteger(bytes) || bytes > limit) {
+          throw new Error(`WebGPU preview buffer ${label} needs ${bytes} bytes, device limit is ${limit} bytes.`);
+        }
+      }
+    };
+    checkSizes(storageSizes, storageLimit);
+    checkSizes(otherSizes, maxBufferSize);
+
+    const densityPointCounts = new Uint32Array(DENSITY_BUCKETS);
+    const densityCurveCounts = new Uint32Array(DENSITY_BUCKETS);
+    let nextBucket = 0;
+    let nextPoint = 0;
+    let lastKey = 0;
+    for (let ci = 0; ci < gp.curveCount; ci++) {
+      const offset = ci * 4;
+      const key = gp.curvesMeta[offset], start = gp.curvesMeta[offset + 2], length = gp.curvesMeta[offset + 3];
+      if (!Number.isFinite(key) || key < lastKey || key >= 1 || start !== nextPoint ||
+          !Number.isInteger(length) || length < 2) throw new Error('Invalid density-sorted groom curve metadata.');
+      // Match the native f32(bucket) * .01f threshold used for the strip index table.
+      while (nextBucket < DENSITY_BUCKETS && key > Math.fround(nextBucket * Math.fround(0.01))) {
+        densityPointCounts[nextBucket] = nextPoint;
+        densityCurveCounts[nextBucket++] = ci;
+      }
+      nextPoint += length;
+      lastKey = key;
+    }
+    if (nextPoint !== ptCount) throw new Error('Groom curve metadata does not cover the packed points.');
+    densityPointCounts.fill(ptCount, nextBucket);
+    densityCurveCounts.fill(gp.curveCount, nextBucket);
+
+    const upload = (data: ArrayBufferView, usage: GPUBufferUsageFlags, minBytes = 16) =>
+      this.createBufferFromData(data, usage, minBytes, allocate);
+    const storage = (size: number) => allocate({ size, usage: GPUBufferUsage.STORAGE });
+    const pointsInBuf = upload(gp.parentPts, GPUBufferUsage.STORAGE, PARENT_POINT_BYTES);
+    const shadePtsBuf = upload(gp.shadePts, GPUBufferUsage.STORAGE, SHADE_POINT_BYTES);
+    const linksBuf = upload(gp.links, GPUBufferUsage.STORAGE, LINK_BYTES);
+    const curvesBuf = upload(gp.curvesMeta, GPUBufferUsage.STORAGE, CURVE_BYTES);
+    const stripIndexBuf = upload(gp.stripIndices, GPUBufferUsage.INDEX);
+    const guideRestBuf = upload(gp.xpbdGuides, GPUBufferUsage.STORAGE, GUIDE_STATION_BYTES);
+    const guideStateBuf = storage(guideStateBytes);
+    const guidePoseBuf = storage(guidePoseBytes);
+    const skinBindBuf = upload(gp.xpbdSkinBinds, GPUBufferUsage.STORAGE, SKIN_BIND_BYTES);
     const xpbdBindGroup = this.device.createBindGroup({
       layout: this.xpbdStepPipeline.getBindGroupLayout(0),
       entries: [
@@ -1163,13 +1321,9 @@ export class WebGPUGroomRenderer {
       ],
     });
 
-    const workBytes = Math.max(48, ptCount * 48);
-    const workBufA = this.device.createBuffer({ size: workBytes, usage: GPUBufferUsage.STORAGE });
-    const workBufB = this.device.createBuffer({ size: workBytes, usage: GPUBufferUsage.STORAGE });
-    const maxBindBytes = this.device.limits.maxStorageBufferBindingSize;
-    const maxChildrenSupported = Math.max(1, Math.min(MAX_CHILDREN, Math.floor(maxBindBytes / Math.max(16, ptCount * 16))));
-    const evalBytes = Math.max(64, ptCount * maxChildrenSupported * 16);
-    const evalPtsBuf = this.device.createBuffer({ size: evalBytes, usage: GPUBufferUsage.STORAGE });
+    const workBufA = storage(workBytes);
+    const workBufB = storage(workBytes);
+    const evalPtsBuf = storage(evalBytes);
 
     const computeBgl = this.finishPreparePipeline.getBindGroupLayout(0);
     const mkComputeBg = (ubo: GPUBuffer, workIn: GPUBuffer, workOut: GPUBuffer) =>
@@ -1237,20 +1391,22 @@ export class WebGPUGroomRenderer {
       if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
     }
     const boundsCenter: [number, number, number] = [
-      (minX + maxX) * 0.5,
-      (minY + maxY) * 0.5,
-      (minZ + maxZ) * 0.5,
+      ptCount ? (minX + maxX) * 0.5 : groom.headCenter[0],
+      ptCount ? (minY + maxY) * 0.5 : groom.headCenter[1],
+      ptCount ? (minZ + maxZ) * 0.5 : groom.headCenter[2],
     ];
-    const boundsRadius = Math.max(0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54);
+    const boundsRadius = ptCount ? Math.max(0.08, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.54) : groom.headRadius;
 
-    const guideLineBuf = this.createBufferFromData(gp.guideLines, GPUBufferUsage.VERTEX);
-    const scalp = this.uploadMeshGpu(groom.scalpPositions, groom.scalpIndices, groom.referenceColor);
+    const guideLineBuf = upload(gp.guideLines, GPUBufferUsage.VERTEX);
+    const scalp = this.uploadMeshGpu(groom.scalpPositions, groom.scalpIndices, groom.referenceColor, null, upload);
 
-    this.groomGpu = {
+    return {
       pointCount: ptCount,
-      curveCount: gp.curveCount,
       stripIndexCount: gp.stripIndexCount,
       densityIndexCounts: gp.densityIndexCounts,
+      densityPointCounts,
+      densityCurveCounts,
+      preparedPointCount: 0,
       maxChildrenSupported,
       pointsInBuf,
       shadePtsBuf,
@@ -1286,21 +1442,13 @@ export class WebGPUGroomRenderer {
       coreThreshold: groom.tipRadiusWorld * 0.01,
       referenceColor: groom.referenceColor,
     };
+  }
 
-    const f = this.groomGpu.frontDir;
-    this.camAzimuth = Math.atan2(f[1], f[0]) + 0.42;
-    this.camElevation = 0.16;
-    this.baseCamAzimuth = this.camAzimuth;
-    this.baseCamElevation = this.camElevation;
-    this.headPivot.fromArray(groom.headCenter);
-    this.headForward.fromArray(f);
-    this.headSide.crossVectors(this.up, this.headForward);
-    this.resetMotion();
-    this.dispatchXpbdResetAndFinish(true);
-    this.shadowDirty = true;
-    this.aoDirty = true;
-    this.emitCamera();
-    this.markActive(1800);
+  getVisibleFiberCount(): number {
+    const g = this.groomGpu;
+    if (!g) return 0;
+    const children = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
+    return g.densityCurveCounts[densityBucket(this.finishParams.density)] * children;
   }
 
   updateXpbd(params: XpbdParams): void {
@@ -1388,9 +1536,10 @@ export class WebGPUGroomRenderer {
     u32[0] = g.pointCount;
     u32[1] = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
     u32[2] = blurPassIndex;
-    u32[3] = g.curveCount;
+    const bucket = densityBucket(this.finishParams.density);
+    u32[3] = g.densityCurveCounts[bucket];
     f32[4] = this.finishParams.radiusScale;
-    f32[5] = this.finishParams.density;
+    u32[5] = g.densityPointCounts[bucket];
     f32[6] = this.finishParams.clump;
     f32[7] = this.finishParams.flyaways;
     f32[8] = g.coreThreshold;
@@ -1446,7 +1595,8 @@ export class WebGPUGroomRenderer {
 
   private encodeHairAo(enc: GPUCommandEncoder, g: GroomGpu): void {
     const children = Math.max(1, Math.min(g.maxChildrenSupported, Math.round(this.finishParams.children)));
-    const totalEvalPts = g.pointCount * children;
+    const activePoints = g.densityPointCounts[densityBucket(this.finishParams.density)];
+    const totalEvalPts = activePoints * children;
     const half = g.boundsRadius * 1.18;
     const span = Math.max(half * 2.0, 1e-4);
     const invSpan = 1.0 / span;
@@ -1463,10 +1613,10 @@ export class WebGPUGroomRenderer {
 
     const u32 = new Uint32Array(this.aoUboRaw);
     const f32 = new Float32Array(this.aoUboRaw);
-    u32[0] = totalEvalPts;
+    u32[0] = activePoints;
     u32[1] = AO_GRID_SIZE;
     u32[2] = this.shaderParams.showScalp ? 1 : 0;
-    u32[3] = 0;
+    u32[3] = g.pointCount;
     f32[4] = this.aoBoundsMin[0];
     f32[5] = this.aoBoundsMin[1];
     f32[6] = this.aoBoundsMin[2];
@@ -1482,10 +1632,10 @@ export class WebGPUGroomRenderer {
     this.device.queue.writeBuffer(this.aoUniformBuf, 0, this.aoUboRaw);
 
     const clearGroups = Math.ceil(AO_VOXEL_COUNT / 256);
-    const splatGroups = Math.min(32768, Math.ceil(totalEvalPts / 256));
+    const splatGroups = Math.min(this.device.limits.maxComputeWorkgroupsPerDimension, Math.ceil(activePoints / 256));
     const gridGroups = AO_GRID_SIZE / 4; // 16x16x16 workgroups of 4x4x4
     this.encodeCompute(enc, this.aoClearPipeline, g.aoBindGroup, clearGroups);
-    this.encodeCompute(enc, this.aoSplatPipeline, g.aoBindGroup, splatGroups);
+    this.encodeCompute(enc, this.aoSplatPipeline, g.aoBindGroup, splatGroups, children);
     this.encodeCompute(enc, this.aoBlurXPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
     this.encodeCompute(enc, this.aoBlurYPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
     this.encodeCompute(enc, this.aoBlurZPipeline, g.aoBindGroup, gridGroups, gridGroups, gridGroups);
@@ -1493,15 +1643,22 @@ export class WebGPUGroomRenderer {
   }
 
   private encodeFinish(enc: GPUCommandEncoder, g: GroomGpu, includeParentBlur: boolean): void {
+    const bucket = densityBucket(this.finishParams.density);
+    const activePoints = g.densityPointCounts[bucket];
+    if (includeParentBlur) g.preparedPointCount = 0;
+    if (activePoints === 0) return;
     this.writeFinishUbo(this.finishUboRaw0, this.finishUniformBuf0, 0);
-    if (includeParentBlur) {
+    // Parent work is pose-independent. Refresh it before eval whenever density
+    // exposes a prefix that hasn't been prepared for the current radius/children.
+    if (activePoints > g.preparedPointCount) {
       this.writeFinishUbo(this.finishUboRaw1, this.finishUniformBuf1, 1);
-      const groups = Math.ceil(g.pointCount / 256);
+      const groups = Math.ceil(activePoints / 256);
       this.encodeCompute(enc, this.finishPreparePipeline, g.prepareBindGroup, groups);
       this.encodeCompute(enc, this.finishBlurPipeline, g.blurBindGroupAtoB, groups);
       this.encodeCompute(enc, this.finishBlurPipeline, g.blurBindGroupBtoA, groups);
+      g.preparedPointCount = activePoints;
     }
-    this.encodeCompute(enc, this.finishEvalPipeline, g.evalBindGroup, Math.ceil(g.curveCount / 64));
+    this.encodeCompute(enc, this.finishEvalPipeline, g.evalBindGroup, Math.ceil(g.densityCurveCounts[bucket] / 64));
   }
 
   private dispatchXpbdResetAndFinish(includeParentBlur: boolean): void {

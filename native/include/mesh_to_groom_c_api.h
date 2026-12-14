@@ -258,7 +258,7 @@ typedef struct MtgScalpBuffers {
  * documented sentinels, or zero for unassigned blend/displacement channels.
  * Array rows use output order. The first stats.guide_curve_count rows are
  * authored, scalp-pinned macro guides. The remaining rows render. Every lock
- * has exactly one macro guide. The guide row points to itself. Lock IDs are
+ * can group multiple macro guides. Each guide row points to itself. Lock IDs are
  * dense in [0, macro_lock_count) and stable within an unchanged solve.
  *
  * An attached detail has parent_lock_id == lock_id, guide_curve_index naming
@@ -345,7 +345,41 @@ typedef struct MtgOutputGroom {
     uint32_t reserved; /* zero */
 } MtgOutputGroom;
 
+/* Additive ABI-101 descriptors. Existing entry points and layouts are unchanged. */
+typedef struct MtgCanonicalFrameV1 {
+    double origin_world[3];
+    double world_units_per_canonical_unit;
+    MtgFrontAxis resolved_front_axis; /* POS_X, NEG_X, POS_Y or NEG_Y */
+    float head_center[3];             /* canonical +X forward, +Z up */
+    float skull_radius;
+    float crown_center[3];
+} MtgCanonicalFrameV1;
+
+typedef struct MtgNeuralFlowPriorV1 {
+    uint32_t struct_size; /* sizeof(MtgNeuralFlowPriorV1) */
+    uint32_t flags;       /* Must be zero. */
+    uint32_t face_count;  /* Source triangle count, including excluded faces. */
+    float flow_min_confidence; /* <=0: .35 */
+    float cut_threshold;       /* <=0: .50 */
+    float flow_blend_weight;   /* <=0: .85 */
+    const float* face_dir_canonical_xyz; /* 3 * face_count: finite vectors, zero = no direction. */
+    const float* face_confidence;        /* face_count: finite values in [0,1]. */
+    const float* halfedge_cut_prob;      /* 3 * face_count: [0,1], negative or nonfinite = use fallback. */
+    /* Slot 3*f+k is opposite corner k, directed from (k+1)%3 to (k+2)%3. */
+} MtgNeuralFlowPriorV1;
+
 #pragma pack(pop)
+
+/* Resolve the same source frame used by the solve (including AUTO and cranial fit).
+ * On failure, *out_frame is unchanged. No allocation is returned. */
+MTG_API int32_t MTG_CALL mtg_resolve_canonical_frame(const MtgInputMesh* source,
+    const MtgSolveConfig* config, MtgCanonicalFrameV1* out_frame) MTG_NOEXCEPT;
+
+/* Same ownership contract as mtg_solve_groom_ex. A NULL prior is identical to
+ * that entry point. All three prior buffers are borrowed for the call only. */
+MTG_API int32_t MTG_CALL mtg_solve_groom_with_prior(const MtgInputMesh* source,
+    const MtgSolveConfig* config, const MtgScalpInputV1* scalp,
+    const MtgNeuralFlowPriorV1* flow_prior, MtgOutputGroom* out) MTG_NOEXCEPT;
 
 /* Check mtg_abi_version() before passing any structs. Initialize *out_groom
  * to zero and set its size and version. A successful solve publishes all
@@ -441,6 +475,24 @@ MTG_OFFSET(MtgInputMesh, materials, 56);
 MTG_OFFSET(MtgInputMesh, triangle_material_slot, 64);
 MTG_OFFSET(MtgInputMesh, material_count, 72);
 MTG_OFFSET(MtgInputMesh, color_domain, 76);
+
+MTG_LAYOUT(MtgCanonicalFrameV1, 64, 8);
+MTG_OFFSET(MtgCanonicalFrameV1, origin_world, 0);
+MTG_OFFSET(MtgCanonicalFrameV1, world_units_per_canonical_unit, 24);
+MTG_OFFSET(MtgCanonicalFrameV1, resolved_front_axis, 32);
+MTG_OFFSET(MtgCanonicalFrameV1, head_center, 36);
+MTG_OFFSET(MtgCanonicalFrameV1, skull_radius, 48);
+MTG_OFFSET(MtgCanonicalFrameV1, crown_center, 52);
+MTG_LAYOUT(MtgNeuralFlowPriorV1, 48, 8);
+MTG_OFFSET(MtgNeuralFlowPriorV1, struct_size, 0);
+MTG_OFFSET(MtgNeuralFlowPriorV1, flags, 4);
+MTG_OFFSET(MtgNeuralFlowPriorV1, face_count, 8);
+MTG_OFFSET(MtgNeuralFlowPriorV1, flow_min_confidence, 12);
+MTG_OFFSET(MtgNeuralFlowPriorV1, cut_threshold, 16);
+MTG_OFFSET(MtgNeuralFlowPriorV1, flow_blend_weight, 20);
+MTG_OFFSET(MtgNeuralFlowPriorV1, face_dir_canonical_xyz, 24);
+MTG_OFFSET(MtgNeuralFlowPriorV1, face_confidence, 32);
+MTG_OFFSET(MtgNeuralFlowPriorV1, halfedge_cut_prob, 40);
 
 MTG_LAYOUT(MtgScalpInputV1, 32, 8);
 MTG_OFFSET(MtgScalpInputV1, struct_size, 0);

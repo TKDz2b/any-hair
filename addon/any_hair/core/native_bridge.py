@@ -1,5 +1,7 @@
 """ctypes contracts for the native groom and cards solvers. Importable without Blender."""
 import ctypes as C
+import json
+import os
 import sys
 from contextlib import contextmanager
 from functools import lru_cache
@@ -72,6 +74,33 @@ class MtgScalpInputV1(C.Structure):
         ("face_mask_count", U32),
         ("flags", U32),
         ("face_mask", C.POINTER(C.c_uint8)),
+    ]
+
+
+class MtgCanonicalFrameV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ("origin_world", F64 * 3),
+        ("world_units_per_canonical_unit", F64),
+        ("resolved_front_axis", U32),
+        ("head_center", F32 * 3),
+        ("skull_radius", F32),
+        ("crown_center", F32 * 3),
+    ]
+
+
+class MtgNeuralFlowPriorV1(C.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ("struct_size", U32),
+        ("flags", U32),
+        ("face_count", U32),
+        ("flow_min_confidence", F32),
+        ("cut_threshold", F32),
+        ("flow_blend_weight", F32),
+        ("face_dir_canonical_xyz", PF),
+        ("face_confidence", PF),
+        ("halfedge_cut_prob", PF),
     ]
 
 
@@ -277,6 +306,25 @@ ABI_LAYOUT = {
         "flags": 20,
         "face_mask": 24,
     }),
+    MtgCanonicalFrameV1: (64, 8, {
+        "origin_world": 0,
+        "world_units_per_canonical_unit": 24,
+        "resolved_front_axis": 32,
+        "head_center": 36,
+        "skull_radius": 48,
+        "crown_center": 52,
+    }),
+    MtgNeuralFlowPriorV1: (48, 8, {
+        "struct_size": 0,
+        "flags": 4,
+        "face_count": 8,
+        "flow_min_confidence": 12,
+        "cut_threshold": 16,
+        "flow_blend_weight": 20,
+        "face_dir_canonical_xyz": 24,
+        "face_confidence": 32,
+        "halfedge_cut_prob": 40,
+    }),
     MtgSolveConfig: (96, 8, {
         "struct_size": 0,
         "abi_version": 4,
@@ -430,11 +478,16 @@ def load_library(path=None):
     version = lib.mtg_abi_version()
     if version != MTG_ABI_VERSION:
         raise RuntimeError(f'{filename} exports ABI {version}, expected {MTG_ABI_VERSION}')
-    solve_ex = getattr(lib, 'mtg_solve_groom_ex', None)
-    if solve_ex is not None:
-        solve_ex.argtypes = [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig),
-                             C.POINTER(MtgScalpInputV1), C.POINTER(MtgOutputGroom)]
-        solve_ex.restype = I32
+    mesh_args = [C.POINTER(MtgInputMesh), C.POINTER(MtgSolveConfig)]
+    scalp_arg, output_arg = C.POINTER(MtgScalpInputV1), C.POINTER(MtgOutputGroom)
+    for name, args in (
+        ('mtg_solve_groom_ex', [scalp_arg, output_arg]),
+        ('mtg_resolve_canonical_frame', [C.POINTER(MtgCanonicalFrameV1)]),
+        ('mtg_solve_groom_with_prior', [scalp_arg, C.POINTER(MtgNeuralFlowPriorV1), output_arg]),
+    ):
+        func = getattr(lib, name, None)
+        if func is not None:
+            func.argtypes, func.restype = mesh_args + args, I32
     return lib
 
 
@@ -679,7 +732,8 @@ class ScalpBindingSnapshot(NamedTuple):
 
 class MeshSnapshot:
     """Own every pointed-to allocation through synchronous solve, including per-slot images."""
-    def __init__(self, depsgraph, obj, *, geometry_only=False, explicit_scalp=False, scalp_vertex_group=None):
+    def __init__(self, depsgraph, obj, *, geometry_only=False, explicit_scalp=False,
+                 scalp_vertex_group=None, origin=None, center_origin=False):
         import numpy as np
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.data
@@ -700,10 +754,23 @@ class MeshSnapshot:
         det = np.linalg.det(matrix[:3, :3])
         if not np.isfinite(matrix).all() or det == 0:
             raise ValueError(f'{obj.name}: invalid world transform')
-        # Limit the size of the intermediate double array on dense scans.
+        if center_origin:
+            if origin is not None:
+                raise ValueError('Choose either a shared mesh origin or a centered origin')
+            center = ((xyz.min(axis=0).astype(np.float64) + xyz.max(axis=0)) * .5
+                      if len(xyz) else np.zeros(3))
+            anchor = matrix[:3, :3] @ center + matrix[:3, 3]
+            # Keep near-origin scenes in direct world space; rebase only when
+            # far enough from the origin that float32 would lose precision.
+            origin = anchor.astype(np.float32) if np.max(np.abs(anchor)) > 16.0 else np.zeros(3, dtype=np.float32)
+        self.origin = np.asarray(origin, dtype=np.float64) if origin is not None else np.zeros(3)
+        if self.origin.shape != (3,) or not np.isfinite(self.origin).all():
+            raise ValueError(f'{obj.name}: invalid mesh origin')
+        # Subtract translations before adding local geometry, even in float64.
+        shift = matrix[:3, 3] - self.origin
         for start in range(0, len(xyz), 131072):
             block = xyz[start:start + 131072]
-            block[:] = block @ matrix[:3, :3].T + matrix[:3, 3]
+            block[:] = block @ matrix[:3, :3].T + shift
         self.data.positions_xyz = self.pointer(xyz, PF)
         ids = _read(tri, 'vertices', 3, np.int32)
         if det < 0:
@@ -866,11 +933,15 @@ FRONTS = ('AUTO', 'POS_X', 'NEG_X', 'POS_Y', 'NEG_Y')
 
 @contextmanager
 def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp_vertex_group=None,
-          scalp_flip_normals=False):
+          scalp_flip_normals=False, neural_flow_model: str | Path | None = None, rebase=False):
     """Yield borrowed output with optional Python-owned ``out.scalp_binding`` provenance.
+
+    With rebase=True, positions and diagnostic coordinates are relative to
+    ``out.origin``. Publish that translation on the output objects.
 
     Head Vertex Group mode supplies a group on ``head_object`` with ``scalp_obj=None``.
     Consumers must finish reading native buffers inside this scope.
+    Neural flow is opt-in via a model path or ANY_HAIR_NEURAL_FLOW_ONNX.
     """
     if scalp_vertex_group is not None:
         if scalp_obj is not None or head_object is None or not scalp_vertex_group:
@@ -883,7 +954,14 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
         raise ValueError('Flipping scalp normals requires an explicit scalp')
 
     lib = load_library()
-    if scalp_obj is None:
+    model_path = neural_flow_model if neural_flow_model is not None else os.environ.get('ANY_HAIR_NEURAL_FLOW_ONNX')
+    if model_path:
+        solve_native = getattr(lib, 'mtg_solve_groom_with_prior', None)
+        resolve_frame = getattr(lib, 'mtg_resolve_canonical_frame', None)
+        if solve_native is None or resolve_frame is None:
+            raise RuntimeError('The installed native library lacks neural flow support. '
+                               'Rebuild and install the AnyHair native DLL before enabling the ONNX prior.')
+    elif scalp_obj is None:
         solve_native = lib.mtg_solve_groom
     else:
         solve_native = getattr(lib, 'mtg_solve_groom_ex', None)
@@ -892,11 +970,12 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
                                'Rebuild and install the AnyHair native DLL before using explicit scalp mode.')
 
     depsgraph = context.evaluated_depsgraph_get()
-    source = MeshSnapshot(depsgraph, source_object)
+    source = MeshSnapshot(depsgraph, source_object, center_origin=rebase)
     scalp = None
     scalp_input = None
     if scalp_obj is not None:
-        scalp = MeshSnapshot(depsgraph, scalp_obj, explicit_scalp=True, scalp_vertex_group=scalp_vertex_group)
+        scalp = MeshSnapshot(depsgraph, scalp_obj, explicit_scalp=True,
+                             scalp_vertex_group=scalp_vertex_group, origin=source.origin)
         mask = scalp.face_mask
         scalp_input = MtgScalpInputV1(
             struct_size=C.sizeof(MtgScalpInputV1), version=MTG_SCALP_INPUT_V1_VERSION,
@@ -912,7 +991,7 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
             head_mesh = MtgInputMesh.from_buffer_copy(scalp.data)
             head_mesh.triangle_uv = None
         else:
-            head = MeshSnapshot(depsgraph, head_object, geometry_only=True)
+            head = MeshSnapshot(depsgraph, head_object, geometry_only=True, origin=source.origin)
             head_mesh = head.data
     cfg = MtgSolveConfig(struct_size=C.sizeof(MtgSolveConfig), abi_version=MTG_ABI_VERSION,
         front_axis=FRONTS.index(options.front_axis),
@@ -927,7 +1006,28 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
         head_mesh=C.pointer(head_mesh) if head_mesh is not None else None)
     out = MtgOutputGroom(struct_size=C.sizeof(MtgOutputGroom), abi_version=MTG_ABI_VERSION)
     try:
-        if scalp_input is None:
+        if model_path:
+            from .neural_flow import predict
+
+            frame = MtgCanonicalFrameV1()
+            status = resolve_frame(C.byref(source.data), C.byref(cfg), C.byref(frame))
+            if status:
+                error = (lib.mtg_last_error() or b'').decode('utf-8', 'replace')
+                raise RuntimeError(f'mtg_resolve_canonical_frame returned {status}: {error}')
+            v = _view(source.data.positions_xyz, source.data.vertex_count, 3)
+            f = _view(source.data.triangle_indices, source.data.triangle_count, 3)
+            prediction = predict(model_path, v, f, frame)
+            prior = MtgNeuralFlowPriorV1(
+                struct_size=C.sizeof(MtgNeuralFlowPriorV1), face_count=source.data.triangle_count,
+                face_dir_canonical_xyz=prediction.face_dir_canonical_xyz.ctypes.data_as(PF),
+                face_confidence=prediction.face_confidence.ctypes.data_as(PF),
+                halfedge_cut_prob=prediction.halfedge_cut_prob.ctypes.data_as(PF),
+            )
+            status = solve_native(C.byref(source.data), C.byref(cfg),
+                                  C.byref(scalp_input) if scalp_input is not None else None,
+                                  C.byref(prior), C.byref(out))
+            del prior, prediction, v, f
+        elif scalp_input is None:
             status = solve_native(C.byref(source.data), C.byref(cfg), C.byref(out))
         else:
             status = solve_native(C.byref(source.data), C.byref(cfg), C.byref(scalp_input), C.byref(out))
@@ -937,6 +1037,8 @@ def solve(context, source_object, head_object, options, *, scalp_obj=None, scalp
         if not out.stats_json or not out.owner:
             raise RuntimeError('ABI 101 success returned an incomplete owned groom')
         out.scalp_binding = scalp.scalp_binding if scalp is not None else None
+        out.origin = source.origin
+        out.diagnostics = _read_diagnostics(out)
         # Native input borrows have ended. Only the Python binding provenance is retained.
         del source, head, head_mesh, cfg, scalp, scalp_input
         yield out
@@ -993,47 +1095,74 @@ def _attribute(hair, name, domain, kind, values):
     attr.data.foreach_set(prop, values.reshape(-1))
 
 
+_HOLD_BATCH_POINTS = 65_536
+
+
 def dynamics_fields(arc, offsets, regions, points, *, has_mount, emergence_length, scalp_gather_end=None,
-                    hold_through_emergence=False):
-    """Build a physical attachment envelope independently of guide station and color."""
+                    hold_through_emergence=False, reuse_station=False):
+    """Build the physical hold envelope. A reused station buffer is borrowed read-only."""
     import numpy as np
 
     first, tip = offsets[:-1], offsets[1:] - 1
-    station = np.clip(arc, 0.0, 1.0).astype(np.float32, copy=True)
-    station[first], station[tip] = 0.0, 1.0
-    lengths = np.diff(offsets)
-    edge = np.empty(len(points), dtype=np.float32)
-    delta = np.diff(points, axis=0)
-    np.sqrt(np.einsum('ij,ij->i', delta, delta), out=edge[1:])
-    edge[first] = 0.0
-    del delta
-    # Keep one absolute arc accumulator. Subtract the selected origin once
-    # per curve when evaluating the hold, without allocating a second dense
-    # arc just to find the emergence station.
-    distance = np.cumsum(edge, dtype=np.float64)
-    if scalp_gather_end is None:
-        start = distance[first]
-        width = emergence_length
-    else:
+    end = None
+    if scalp_gather_end is not None:
         end = np.asarray(scalp_gather_end, dtype=np.int64)
-        if end.shape != first.shape or np.any(end < 2) or np.any(end >= lengths - 1):
+        if end.shape != first.shape or np.any(end < 2) or np.any(end >= tip - first):
             raise ValueError('Invalid scalp gather boundaries')
-        gather = distance[first + end]
-        if hold_through_emergence:
-            start = gather
-            width = np.maximum(1e-8, np.minimum(emergence_length, .4 * (distance[tip] - gather)))
+    station = arc if reuse_station and arc.dtype == np.float32 else None
+    if station is not None:
+        if np.any(arc[first].view(np.uint32) != 0) or np.any(arc[tip] != 1.):
+            station = None
         else:
-            origin = distance[first]
-            prefix = gather - origin
-            start = origin + .52 * prefix
-            width = np.maximum(emergence_length, .68 * prefix)
-    distance -= np.repeat(start, lengths)
-    distance /= np.repeat(width, lengths) if scalp_gather_end is not None else width
-    t = np.clip(distance, 0.0, 1.0, out=distance)
-    hold = (1.0 - t**3 * (10.0 + t * (-15.0 + 6.0 * t))).astype(np.float32)
-    if has_mount:
-        mounted = np.isin(regions, (0, 1))
-        hold[np.repeat(mounted, lengths)] = 1.0
+            for i in range(0, len(arc), _HOLD_BATCH_POINTS):
+                block = arc[i:i + _HOLD_BATCH_POINTS]
+                if not ((block >= 0.) & (block <= 1.)).all():
+                    station = None
+                    break
+    if station is None:
+        station = np.empty(len(arc), dtype=np.float32)
+        np.clip(arc, 0., 1., out=station)
+        station[first], station[tip] = 0., 1.
+
+    hold = np.empty(len(points), dtype=np.float32)
+    carry = 0.
+    a = 0
+    while a < len(first):
+        lo = int(offsets[a])
+        b = max(a + 1, int(np.searchsorted(offsets, lo + _HOLD_BATCH_POINTS, side='right')) - 1)
+        hi = int(offsets[b])
+        roots, tips = first[a:b] - lo, tip[a:b] - lo
+        lengths = tips - roots + 1
+        delta = np.diff(points[lo:hi], axis=0)
+        edge = np.empty(hi - lo, dtype=np.float32)
+        np.sqrt(np.einsum('ij,ij->i', delta, delta), out=edge[1:])
+        edge[roots] = 0.
+        del delta
+        # Seed the same ordered float64 sum used by the full-buffer version.
+        distance = np.empty(hi - lo, dtype=np.float64)
+        distance[0] = carry
+        distance[1:] = edge[1:]
+        np.cumsum(distance, out=distance)
+        carry = distance[-1]
+        start = distance[roots]
+        width = emergence_length
+        if end is not None:
+            gather = distance[roots + end[a:b]]
+            if hold_through_emergence:
+                start = gather
+                width = np.maximum(1e-8, np.minimum(emergence_length, .4 * (distance[tips] - gather)))
+            else:
+                prefix = gather - start
+                start = start + .52 * prefix
+                width = np.maximum(emergence_length, .68 * prefix)
+        distance -= np.repeat(start, lengths)
+        distance /= np.repeat(width, lengths) if end is not None else width
+        t = np.clip(distance, 0., 1., out=distance)
+        result = hold[lo:hi]
+        result[:] = 1. - t**3 * (10. + t * (-15. + 6. * t))
+        if has_mount:
+            result[np.repeat(np.isin(regions[a:b], (0, 1)), lengths)] = 1.
+        a = b
     return station, hold
 
 
@@ -1043,7 +1172,14 @@ _LEGACY_FINISH_FIELDS = frozenset(('ribbon_spread_xyz', 'ribbon_normal_xyz', 'ri
 _GUIDE_RENDER_FIELDS = frozenset(('clump_offset_xyz', 'finish_allowance', 'outward_allowance'))
 
 
-def write_curves(hair, out, *, guides):
+def _read_diagnostics(out):
+    info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+    if not isinstance(info, dict):
+        raise ValueError('Native groom diagnostics must be a JSON object')
+    return info
+
+
+def write_curves(hair, out, *, guides, diagnostics=None):
     import numpy as np
     split, total = out.stats.guide_curve_count, out.curve_count
     if not 0 < split < total or total - split != out.stats.render_curve_count:
@@ -1088,15 +1224,17 @@ def write_curves(hair, out, *, guides):
             reference = np.median(values[::max(1, len(values) // 4096), :3], axis=0).tolist()
         if field == 'radius' and guides:
             _attribute(hair, 'groom_width', 'POINT', 'FLOAT', values * 2)
-    import json
-    info = json.loads(C.string_at(out.stats_json, out.stats_json_byte_count))
+    info = diagnostics if diagnostics is not None else getattr(out, 'diagnostics', None)
+    if info is None:
+        # Direct callers may construct an output without using solve().
+        out.diagnostics = info = _read_diagnostics(out)
     regions = _view(out.curves.updo_region, total)[a:b, 0]
     gather_end = _view(out.curves.scalp_gather_end, total)[a:b, 0]
     station = _view(out.points.xpbd_bind_u, out.point_count)[start:stop, 0]
     bind_u, hold = dynamics_fields(
         station, local, regions, xyz_local, has_mount='updo_mount_world' in info,
         emergence_length=info['skull_radius_world'] * .05, scalp_gather_end=gather_end,
-        hold_through_emergence=True,
+        hold_through_emergence=True, reuse_station=True,
     )
     _attribute(hair, 'xpbd_surface_hold', 'POINT', 'FLOAT', hold)
     _attribute(hair, ATTR_XPBD_BIND_U, 'POINT', 'FLOAT', bind_u)

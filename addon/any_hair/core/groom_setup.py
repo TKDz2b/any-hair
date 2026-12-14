@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
-import json
 from pathlib import Path
 
 import bpy
@@ -146,7 +144,7 @@ def _capture_turn_allowance(g, geometry):
     return capture.outputs["Geometry"], capture.outputs["Turn Allowance"]
 
 
-def _modifiers(groom, config, scale, created):
+def _modifiers(groom, config, scale, created, *, launch_distance):
     group = _geometry_group("AnyHair | Finish", created)
     children = group.interface.new_socket(name="Children", in_out="INPUT", socket_type="NodeSocketInt")
     children.min_value, children.max_value, children.default_value = 1, 5, config.gn_children
@@ -255,6 +253,20 @@ def _modifiers(groom, config, scale, created):
     requested = g.vector("LENGTH", 3210, -990, offset)
     allowance = g.math("MINIMUM", 3440, -1000, 1., g.math("DIVIDE", 3230, -1250, turn_allowance, requested))
     offset = g.vector("SCALE", 3670, -930, offset, allowance)
+
+    # Reserve room for the finished child radius in the inward direction.
+    # Relax both restrictions smoothly over the first eight physical mm.
+    from_root = g.node("GeometryNodeSplineParameter", 3450, -1570).outputs["Length"]
+    release = _smooth_factor(g, from_root, 0., launch_distance, 3680, -1570)
+    launch = g.math("SUBTRACT", 3900, -1570, 1., release)
+    reserve = g.math("MULTIPLY", 4120, -1570, fiber_radius, launch)
+    clearance = g.math("MAXIMUM", 4560, -1570, 0., g.math("SUBTRACT", 4340, -1570, gap, reserve))
+    inward = g.vector("DOT_PRODUCT", 3900, -1180, offset, outward)
+    # Only remove excess inward motion. The tangential component and the
+    # outward-only loft keep their existing budgets.
+    floor = g.math("MULTIPLY", 4780, -1570, clearance, -1.)
+    correction = g.math("MAXIMUM", 4780, -1160, 0., g.math("SUBTRACT", 4550, -1160, floor, inward))
+    offset = g.vector("ADD", 5220, -930, offset, g.vector("SCALE", 5000, -1120, outward, correction))
 
     final_curves = radius.outputs["Curve"]
     if "groom_core" in groom.data.attributes:
@@ -967,8 +979,9 @@ def _direct_binding(context, surface, out, stats):
         raise ValueError(f'{surface.name}: modifiers changed the selected binding UVs. Apply the UV changes first.')
 
     evaluated = surface.evaluated_get(context.evaluated_depsgraph_get())
-    matrix = evaluated.matrix_world.copy()
-    world = np.asarray(matrix, np.float64)
+    world = np.array(evaluated.matrix_world, dtype=np.float64)
+    # Curves and their pin rest data share the solver's translated frame.
+    world[:3, 3] -= np.asarray(getattr(out, 'origin', (0.0, 0.0, 0.0)), dtype=np.float64)
     xyz = native_bridge._read(evaluated.data.vertices, 'co', 3, np.float32)
     pins = native_bridge._view(out.curves.root_triangle, out.curve_count).ravel()
     weights = native_bridge._view(out.curves.root_barycentric, out.curve_count, 3)
@@ -1014,12 +1027,15 @@ def _direct_binding(context, surface, out, stats):
         raise ValueError(f'{surface.name}: a binding triangle collapsed in the evaluated pose')
     edge /= edge_length[:, None]
     normal /= area[:, None]
-    return matrix.inverted(), input_tri, bary, vertices, transport, root, edge, normal
+    # Compute inv(surface_world) @ Translation(origin) without subtracting
+    # large translations in Blender's float32 matrix arithmetic.
+    parent_inverse = Matrix(np.linalg.inv(world).tolist())
+    return parent_inverse, input_tri, bary, vertices, transport, root, edge, normal
 
 
 def _write_direct_binding(obj, surface, uv_layer, binding, selection):
     parent_inverse, triangles, bary, vertices, transport, root, edge, normal = binding
-    # Keep solved coordinates, radii and direction fields in bind-world axes.
+    # Keep rebased coordinates, radii and direction fields in bind-world axes.
     # Parenting contributes exactly the delta from the binding object's pose.
     obj.parent = surface
     obj.matrix_parent_inverse = parent_inverse
@@ -1036,18 +1052,24 @@ def _write_direct_binding(obj, surface, uv_layer, binding, selection):
 
 
 def _add_direct_surface_deform(groom, guide, surface, created):
-    # Drive the transform from the pinned triangle in the evaluated surface.
-    # This avoids reverse UV lookup ambiguity and a rest_position attribute on
-    # the caller's mesh. Object Info converts into each Curves object's space.
+    # Read the evaluated triangles in surface-local space. The shared parent
+    # already applies object motion, so the inverse of the bind parent-inverse
+    # maps those triangle points into the groom's rest axes without combining
+    # large world translations in Object Info's float32 relative transform.
     name = 'Deform Curves on Surface | Pinned Triangles'
     group = _geometry_group(name, created)
     group['any_hair_surface_deform'] = True
     graph = _Graph(group)
     inputs = graph.node('NodeGroupInput', 0, 560).outputs
     info = graph.node('GeometryNodeObjectInfo', 0, 270)
-    info.transform_space = 'RELATIVE'
+    info.transform_space = 'ORIGINAL'
     info.inputs['Object'].default_value = surface
     info.inputs['As Instance'].default_value = False
+    surface_to_groom = groom.matrix_parent_inverse.inverted()
+    matrix = graph.node('FunctionNodeCombineMatrix', 240, 660, 'Surface local to bind frame')
+    for col in range(4):
+        for row in range(4):
+            matrix.inputs[f'Column {col + 1} Row {row + 1}'].default_value = surface_to_groom[row][col]
     position = graph.node('GeometryNodeInputPosition', 0, -60).outputs['Position']
     corners = []
     for corner in range(3):
@@ -1057,7 +1079,10 @@ def _add_direct_surface_deform(groom, guide, surface, created):
         graph.set(sample.inputs['Geometry'], info.outputs['Geometry'])
         graph.set(sample.inputs['Value'], position)
         graph.set(sample.inputs['Index'], graph.attribute(f'any_hair_bind_vertex_{corner}', 'INT', 240, y))
-        corners.append(sample.outputs['Value'])
+        transform = graph.node('FunctionNodeTransformPoint', 680, y)
+        graph.set(transform.inputs['Vector'], sample.outputs['Value'])
+        graph.set(transform.inputs['Transform'], matrix.outputs['Matrix'])
+        corners.append(transform.outputs['Vector'])
     weights = graph.node('ShaderNodeSeparateXYZ', 740, 0)
     graph.set(weights.inputs['Vector'], graph.attribute('any_hair_bind_weights', 'FLOAT_VECTOR', 500, 0))
     weighted = [graph.vector('SCALE', 980, -190 * k, corner, weights.outputs[axis])
@@ -1112,10 +1137,19 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 and (is_render_groom(o) or is_guide_groom(o) or o.get(_SCALP))]
     try:
         with native_bridge.solve(context, source_obj, head_obj, config, scalp_obj=scalp_obj,
-                                 scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals) as out:
+                                 scalp_vertex_group=scalp_vertex_group, scalp_flip_normals=scalp_flip_normals,
+                                 rebase=True) as out:
             if progress_cb:
                 progress_cb(70)
-            stats = json.loads(ctypes.string_at(out.stats_json, out.stats_json_byte_count))
+            diagnostics = getattr(out, 'diagnostics', None)
+            if diagnostics is None:
+                diagnostics = native_bridge._read_diagnostics(out)
+            origin = np.asarray(getattr(out, 'origin', (0.0, 0.0, 0.0)), dtype=np.float64)
+            stats = diagnostics.copy()
+            for key in ('cranial_center_world', 'updo_mount_world', 'crown_parting_world'):
+                if key in stats:
+                    points = np.asarray(stats[key], dtype=np.float64).reshape(-1, 3) + origin
+                    stats[key] = points.tolist() if key == 'crown_parting_world' else points[0].tolist()
             stats.update({key: getattr(out.stats, key) for key, _ in out.stats._fields_})
             axis = native_bridge.FRONTS[out.frame.front_axis]
             scale = out.frame.world_units_per_canonical_unit
@@ -1126,9 +1160,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             if snapshot is None:
                 scalp = create_object(bpy.data.meshes, _SCALP_NAME)
                 native_bridge.write_scalp(scalp.data, out.scalp)
+                scalp.location = origin.tolist()
                 scalp[_SCALP] = True
                 scalp.add_rest_position_attribute = True
-                scalp.hide_viewport = True
                 if head_obj:
                     scalp['any_hair_fitted_head'] = head_obj
             else:
@@ -1137,9 +1171,9 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 progress_cb(78)
             for guides, name in ((True, _GUIDES_NAME), (False, _GROOM_NAME)):
                 obj = create_object(bpy.data.hair_curves, name)
-                reference = native_bridge.write_curves(obj.data, out, guides=guides)
+                reference = native_bridge.write_curves(obj.data, out, guides=guides, diagnostics=diagnostics)
                 if snapshot is None:
-                    obj.parent = scalp  # The proxy and the curves use world coordinates and identity transforms.
+                    obj.parent = scalp  # Proxy and curves share the same translated frame.
                     obj.data.surface, obj.data.surface_uv_map = scalp, UV_NAME
                 else:
                     split = out.stats.guide_curve_count
@@ -1148,7 +1182,6 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                 if guides:
                     guide = obj
                     guide[_GUIDES] = True
-                    guide.hide_render = guide.hide_viewport = True
                 else:
                     groom = obj
                     groom[_GROOM], groom[_GUIDES_LINK] = True, guide
@@ -1156,9 +1189,10 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
                     groom['detected_front_axis'], groom['scale_to_canon'] = axis, scale
                     groom['groom_head_center'] = tuple(out.frame.origin_world)
                     groom['groom_head_radius'] = stats.get('skull_radius_world', .095)
-                    groom['any_hair_cranial_center'] = stats['cranial_center_world']
-                    if 'updo_mount_world' in stats:
-                        groom['any_hair_updo_mount'] = stats['updo_mount_world']
+                    # The material and XPBD adapter consume groom-local coordinates.
+                    groom['any_hair_cranial_center'] = diagnostics['cranial_center_world']
+                    if 'updo_mount_world' in diagnostics:
+                        groom['any_hair_updo_mount'] = diagnostics['updo_mount_world']
         if progress_cb:
             progress_cb(88)
         if stats.get("render_curve_count", 0) <= 0:
@@ -1170,7 +1204,8 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
             created.append((bpy.data.materials, material))
         if snapshot is None:
             ensure_matte_scalp(groom, created, render_visible=(head_obj is None))
-        _modifiers(groom, config, scale, created)
+        mm_world = stats.get('groom_mm_world', stats.get('skull_radius_world', .095) / 95.)
+        _modifiers(groom, config, scale, created, launch_distance=8. * mm_world)
         if snapshot is None:
             deform = _add_surface_deform(groom, created)
             guide.modifiers.new("Deform Curves on Surface | UVMap", "NODES").node_group = deform
@@ -1180,6 +1215,12 @@ def run_groom_pipeline(context, source_obj, head_obj, config, progress_cb=None, 
         # not need to notify the viewport about a partially authored groom.
         for obj in objects:
             collection.objects.link(obj)
+        # Flush parented/translated matrix_world on groom, guide, and proxy scalp
+        # before hiding viewport-excluded helper objects.
+        context.view_layer.update()
+        if snapshot is None:
+            scalp.hide_viewport = True
+        guide.hide_render = guide.hide_viewport = True
     except BaseException:
         for obj in reversed(objects):
             bpy.data.objects.remove(obj, do_unlink=True)

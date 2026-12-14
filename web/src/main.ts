@@ -6,7 +6,7 @@ import { applyDomTranslations, formatAppError, formatTriCount, getLang, onLangCh
 import { LiquidLandingStage, type SampleItem } from './landingStage';
 import { loadMeshFromArrayBuffer, loadMeshFromUrl, prefetchMeshUrl, prepareHeadMeshForSolver, prepareMeshForSolver, rotateMeshUpAxis } from './meshLoader';
 import { initReleaseModal } from './releaseNotes';
-import type { FinishParams, GroomBuffers, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
+import type { FinishParams, GroomBuffers, GroomWithPreview, LoadedMesh, MeshWarningKind, ShaderParams, SolveParams, ThreadMode, XpbdParams } from './types';
 import { WebGPUGroomRenderer } from './webgpuRenderer';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -421,14 +421,14 @@ async function bootstrap() {
     }
   };
 
-  const localizeWorkerStage = (data: { stage?: string; message?: string; strandCount?: number; threadCount?: number }): string => {
+  const localizeWorkerStage = (data: { stage?: string; message?: string; strandCount?: number; threadCount?: number; is64?: boolean }): string => {
     if (getLang() === 'zh') return data.message ?? t('solver.solving');
     switch (data.stage) {
       case 'init':
       case 'wasm_load':
         return 'Loading multi-threaded WASM engine...';
       case 'wasm_init':
-        return 'Initializing worker pool & memory...';
+        return data.is64 ? 'Initializing 64-bit worker pool & memory (16GB)...' : 'Initializing worker pool & memory...';
       case 'solving':
         return `Solving ${(data.strandCount ?? 20000).toLocaleString()} strands (${data.threadCount ?? 16}T)...`;
       case 'pack_gpu':
@@ -452,7 +452,7 @@ async function bootstrap() {
     }
   };
 
-  const handleWorkerMessage = (ev: MessageEvent) => {
+  const handleWorkerMessage = async (ev: MessageEvent) => {
     const data = ev.data;
     if (!data) return;
     if (data.type === 'boot' || data.type === 'pong') {
@@ -482,12 +482,30 @@ async function bootstrap() {
       }
     } else if (data.type === 'done') {
       stopProgressTimers();
+      const next = data.groom as GroomWithPreview;
+      if (typeof next.stats?.wasm_mode === 'string') {
+        document.documentElement.dataset.wasmMode = next.stats.wasm_mode;
+      }
+      try {
+        if (!await renderer.setGroom(next, () => solving && data.id === reqId)) return;
+      } catch (error) {
+        if (data.id !== reqId || !solving) return;
+        solving = false;
+        btnSolve.disabled = !sourceMesh;
+        if (btnDockSolve) btnDockSolve.disabled = !sourceMesh;
+        setDockSolveLabel(null);
+        showAppError('gpu', error);
+        scheduleWorkerReclaim(12000);
+        return;
+      }
+      // Exporters retain the lossless arrays. The staging payload can now be collected.
+      const { gpu: _uploadedPreview, ...exportGroom } = next;
+      currentGroom = exportGroom;
       solving = false;
       solverSettingsPending = false;
       btnSolve.disabled = false;
       if (btnDockSolve) btnDockSolve.disabled = false;
       setDockSolveLabel(null);
-      currentGroom = data.groom as GroomBuffers;
       if (pendingPresetChildren !== null) {
         $<HTMLInputElement>('inp-children').value = String(pendingPresetChildren);
         pendingPresetChildren = null;
@@ -497,15 +515,9 @@ async function bootstrap() {
           ? `×${fpSync.children} · Den ${Math.round(fpSync.density * 100)}% · Clump ${fpSync.clump.toFixed(2)}`
           : `×${fpSync.children} · 密度 ${Math.round(fpSync.density * 100)}% · 聚束 ${fpSync.clump.toFixed(2)}`;
       }
-      try {
-        renderer.updateFinish(readFinishParams());
-        renderer.updateShader(readShaderParams());
-        renderer.updateXpbd(readXpbdParams());
-        renderer.setGroom(currentGroom);
-      } catch (err) {
-        showAppError('gpu', err);
-        return;
-      }
+      renderer.updateFinish(readFinishParams());
+      renderer.updateShader(readShaderParams());
+      renderer.updateXpbd(readXpbdParams());
       btnExportAbc.disabled = false;
       btnExportGuides.disabled = false;
       btnExportScalp.disabled = false;
@@ -573,8 +585,7 @@ async function bootstrap() {
   const createSolverWorker = (): Worker => {
     workerBooted = false;
     workerBootError = null;
-    const workerUrl = new URL('./wasm/solver-worker.js?v=v101_20261211_0001', window.location.href).href;
-    const w = new Worker(workerUrl, { type: 'module' });
+    const w = new Worker(new URL('./solver.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = handleWorkerMessage;
     w.onerror = (ev: ErrorEvent) => {
       const loc = ev.filename ? ` (${ev.filename.split('/').pop()}:${ev.lineno})` : '';
@@ -624,9 +635,6 @@ async function bootstrap() {
   };
   syncThreadOptions();
 
-  // Scale lossless viewport point budget to GPU's actual storage binding limit
-  const gpuMaxLossless = renderer.maxStorageBindingBytes >= 256 * 1024 * 1024 ? 2_400_000 : 1_600_000;
-
   const readSolveParams = (): SolveParams => ({
     frontAxis: Number($<HTMLSelectElement>('sel-front').value),
     partingMode: Number($<HTMLSelectElement>('sel-parting').value),
@@ -635,7 +643,6 @@ async function bootstrap() {
     pointsPerCurve: Number($<HTMLInputElement>('inp-points').value),
     flowPrecision: Number($<HTMLSelectElement>('sel-flow').value),
     threadMode: selThreads.value as ThreadMode,
-    maxLosslessPts: gpuMaxLossless,
     rootRadiusMm: 0.108,
     tipRadiusMm: 0.028,
     volumeLoft: Number($<HTMLInputElement>('inp-loft').value),
@@ -708,8 +715,7 @@ async function bootstrap() {
       }
       return;
     }
-    const fp = readFinishParams();
-    const visibleFibers = Math.round(currentGroom.renderCount * fp.density * fp.children);
+    const visibleFibers = renderer.getVisibleFiberCount();
     if (sumStatsMain) {
       sumStatsMain.textContent = isEn
         ? `${visibleFibers.toLocaleString()} strands · ${(currentGroom.elapsedMs / 1000).toFixed(1)}s`
@@ -717,9 +723,9 @@ async function bootstrap() {
     }
     if (detailsOpen) {
       statsBar.innerHTML =
-        `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()} (${(currentGroom.renderCount / 1000).toFixed(0)}k×${fp.children})</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.renderedLabel')}</em><strong>${visibleFibers.toLocaleString()}</strong></span>` +
         `<span class="stats-kv"><em>${t('status.guidesLabel')}</em><strong>${currentGroom.guideCount.toLocaleString()}</strong></span>` +
-        `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T)</strong></span>` +
+        `<span class="stats-kv"><em>${t('status.timeLabel')}</em><strong>${(currentGroom.elapsedMs / 1000).toFixed(2)}s (${currentGroom.threadsUsed}T${currentGroom.stats?.wasm_mode === 'wasm64' ? ' · 64b' : ''})</strong></span>` +
         `<span class="stats-kv"><em>${t('status.frontFpsLabel')}</em><strong>${FRONT_LABELS[currentGroom.frontAxis] ?? '?'} · ${fpsText}</strong></span>`;
     }
   };
@@ -816,6 +822,8 @@ async function bootstrap() {
         mesh: solverMesh,
         headMesh: solverHead,
         params,
+        wasmBaseUrl: new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI).href,
+        previewBudget: renderer.getPreviewBudget(),
       });
     } catch (err) {
       failSolve(err, true);

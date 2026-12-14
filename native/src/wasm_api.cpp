@@ -8,7 +8,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
+#include <queue>
 #include <utility>
 #include <vector>
 
@@ -292,6 +294,12 @@ MTG_WASM_EXPORT int32_t mtg_wasm_abi_version(void) {
     return static_cast<int32_t>(mtg_abi_version());
 }
 
+static thread_local bool solve_out_of_memory = false;
+
+MTG_WASM_EXPORT uint32_t mtg_wasm_solve_out_of_memory() {
+    return solve_out_of_memory ? 1u : 0u;
+}
+
 MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
     uint32_t vertex_count,
     uint32_t triangle_count,
@@ -324,7 +332,8 @@ MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
     float tip_radius_mm,
     float volume_loft,
     float head_clearance_mm
-) {
+) try {
+    solve_out_of_memory = false;
     std::vector<float> base_tex_f32;
     std::vector<float> norm_tex_f32;
 
@@ -437,29 +446,120 @@ MTG_WASM_EXPORT MtgWasmSession* mtg_wasm_solve(
 
     const MtgStatus st = mtg_solve_groom(&src, &cfg, &session->groom);
     if (st != MTG_OK) {
+        solve_out_of_memory = st == MTG_OUT_OF_MEMORY;
         return nullptr;
     }
     return session.release();
+} catch (const std::bad_alloc&) {
+    solve_out_of_memory = true;
+    return nullptr;
 }
 
-/**
- * Pack WebGPU viewport buffers directly in C++20 SIMD:
- * - Sorts render curves by density_key ascending for O(1) GPU drawIndexed culling.
- * - Keeps 100% lossless native curves up to max_lossless_pts (default 1.8M pts),
- *   falling back to strict 8-deg / 0.6mm look-ahead adaptive decimation only for huge 42k-64k budgets.
- * - Generates indexed triangle-strip buffers with 0xFFFFFFFF primitive restart (3x fewer vertices!).
- */
-MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, uint32_t max_lossless_pts,
-                                          float world_units_per_meter, float skull_rad) {
-    if (!s || !s->groom.owner) return;
+// Upper bound per retained point for a strand with at least two points:
+// 160 B point records, <=24 B strip indices (including restarts), <=8 B curve metadata.
+constexpr uint32_t GPU_PACK_BYTES_PER_POINT = 192u;
+constexpr uint32_t GPU_DENSITY_TABLE_BYTES = 101u * sizeof(uint32_t);
+constexpr uint32_t GPU_PACK_OK = 0u;
+constexpr uint32_t GPU_PACK_OOM = 1u;
+constexpr uint32_t GPU_PACK_BUDGET_TOO_SMALL = 2u;
+
+// Assign a proportional point quota to each (lock, volume layer). Sample within
+// each stratum in density-key order, then use any spare quota for whole strands.
+static void thin_preview_strands(std::vector<uint32_t>& lengths, const std::vector<uint32_t>& order,
+                                 const MtgCurveBuffers& curves, uint32_t guide_count,
+                                 uint64_t total, uint32_t cap) {
+    std::vector<uint32_t> strata;
+    for (uint32_t i = 0; i < lengths.size(); ++i) {
+        if (lengths[i] != 0u) strata.push_back(i);
+    }
+    const auto key = [&](uint32_t i) {
+        const uint32_t c = guide_count + order[i];
+        return std::pair{curves.lock_id[c], curves.volume_layer[c]};
+    };
+    std::sort(strata.begin(), strata.end(), [&](uint32_t a, uint32_t b) {
+        const auto ka = key(a), kb = key(b);
+        return ka == kb ? a < b : ka < kb;
+    });
+    std::vector<uint8_t> selected(lengths.size());
+    struct Stratum {
+        std::size_t next, end;
+        uint64_t weight;
+        uint32_t kept;
+        uint32_t tie_break;
+        double next_share;
+    };
+    const auto compare = [](const Stratum& a, const Stratum& b) {
+        return std::pair{a.next_share, a.tie_break} > std::pair{b.next_share, b.tie_break};
+    };
+    std::priority_queue<Stratum, std::vector<Stratum>, decltype(compare)> spare(compare);
+    const auto enqueue = [&](Stratum group, uint32_t remaining) {
+        while (group.next < group.end) {
+            const uint32_t i = strata[group.next];
+            if (!selected[i] && lengths[i] <= remaining) {
+                group.next_share = (double(group.kept) + 0.5 * lengths[i]) / double(group.weight);
+                spare.push(group);
+                return;
+            }
+            ++group.next;
+        }
+    };
+    uint64_t cumulative = 0;
+    uint32_t remaining = cap;
+    for (std::size_t first = 0; first < strata.size();) {
+        std::size_t last = first;
+        uint64_t weight = 0;
+        do {
+            weight += lengths[strata[last++]];
+        } while (last < strata.size() && key(strata[first]) == key(strata[last]));
+        const uint32_t quota = uint32_t((cumulative + weight) * cap / total - cumulative * cap / total);
+        cumulative += weight;
+        uint32_t group_remaining = quota;
+        uint64_t credit = weight / 2u;
+        for (std::size_t j = first; j < last && group_remaining > 0u; ++j) {
+            const uint32_t i = strata[j];
+            const uint32_t n = lengths[i];
+            credit += uint64_t(n) * quota;
+            if (n <= group_remaining && credit >= uint64_t(n) * weight) {
+                selected[i] = 1u;
+                group_remaining -= n;
+                credit -= uint64_t(n) * weight;
+            }
+        }
+        const uint32_t kept_points = quota - group_remaining;
+        remaining -= kept_points;
+        // Spread equal-priority groups across locks instead of favoring sorted IDs.
+        enqueue({first, last, weight, kept_points, uint32_t(first) * 2654435761u, 0.0}, remaining);
+        first = last;
+    }
+    while (remaining >= 2u && !spare.empty()) {
+        auto group = spare.top();
+        spare.pop();
+        const uint32_t i = strata[group.next++];
+        if (lengths[i] <= remaining) {
+            selected[i] = 1u;
+            group.kept += lengths[i];
+            remaining -= lengths[i];
+        }
+        enqueue(group, remaining);
+    }
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        if (!selected[i]) lengths[i] = 0u;
+    }
+}
+
+MTG_WASM_EXPORT uint32_t mtg_wasm_pack_gpu_budgeted(MtgWasmSession* s, float tip_radius_mm,
+    uint32_t max_points, uint32_t max_bytes, float world_units_per_meter, float skull_rad) try {
+    if (!s || !s->groom.owner) return GPU_PACK_OK;
     const auto& g = s->groom;
     auto& out = s->gpu;
     out = {};
+    if (max_bytes < GPU_DENSITY_TABLE_BYTES) return GPU_PACK_BUDGET_TOO_SMALL;
+    uint32_t bytes_left = max_bytes - GPU_DENSITY_TABLE_BYTES;
 
     const uint32_t guide_count = g.stats.guide_curve_count;
     const uint32_t render_count = g.stats.render_curve_count;
     const uint32_t total_curves = g.curve_count;
-    if (render_count == 0 || guide_count + render_count > total_curves) return;
+    if (render_count == 0 || guide_count + render_count > total_curves) return GPU_PACK_OK;
 
     const auto* offsets = g.curves.offsets;
     const auto* pos = g.points.positions_xyz;
@@ -677,7 +777,14 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
             bc.sim_gi = donor_to_sim[bc.guide_curves[0]];
         }
     }
-    pair_guide_stations(sim_guides, groups);
+    const auto physics_bytes = sim_guides.size() * XPBD_GUIDE_PTS * 32u;
+    const bool pack_physics = physics_bytes <= bytes_left / 4u;
+    if (pack_physics) {
+        bytes_left -= static_cast<uint32_t>(physics_bytes);
+        pair_guide_stations(sim_guides, groups);
+    } else {
+        sim_guides.clear();
+    }
     out.xpbd_guide_count = uint32_t(sim_guides.size());
     out.xpbd_guides.reserve(sim_guides.size() * XPBD_GUIDE_PTS * 8u);
     for (const auto& guide : sim_guides) {
@@ -710,7 +817,7 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
 
     // Median reference color for matte scalp shading
     const uint32_t r_start_all = static_cast<uint32_t>(offsets[guide_count]);
-    const uint32_t r_stop_all = static_cast<uint32_t>(offsets[total_curves]);
+    const uint32_t r_stop_all = static_cast<uint32_t>(offsets[guide_count + render_count]);
     const uint32_t raw_render_pts = r_stop_all - r_start_all;
     const bool dense_viewport = raw_render_pts > 1'200'000u;
     {
@@ -742,43 +849,17 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
         return da != db ? da < db : a < b;
     });
 
-    const uint32_t lossless_cap = max_lossless_pts ? max_lossless_pts : 1800000u;
-    const bool need_adaptive = raw_render_pts > lossless_cap;
+    // CurveMeta stores numeric f32 offsets, which are exact through 2^24.
+    const uint32_t point_cap = std::min({max_points, bytes_left / GPU_PACK_BYTES_PER_POINT, 1u << 24u});
+    const bool need_adaptive = raw_render_pts > point_cap;
     const float cos_lim = std::cos(8.0f * 3.1415926535f / 180.0f);
     const float eff_scale = std::max(frame_scale, 0.1f);
     const float max_seg = 0.014f * eff_scale;
     const float max_err_sq = (0.0006f * eff_scale) * (0.0006f * eff_scale);
 
-    // Pre-reserve generous space
-    const uint32_t est_pts = need_adaptive ? std::min(raw_render_pts, lossless_cap) : raw_render_pts;
-    out.parent_pts.reserve(static_cast<std::size_t>(est_pts) * 16u);
-    out.shade_pts.reserve(static_cast<std::size_t>(est_pts) * 12u);
-    out.links.reserve(static_cast<std::size_t>(est_pts) * 4u);
-    out.xpbd_skin_binds.reserve(static_cast<std::size_t>(est_pts) * 8u);
-    out.curves_meta.resize(static_cast<std::size_t>(render_count) * 4u);
-    // Reserve for 2x-3x adaptive Catmull-Rom spline strip indices per curve segment
-    out.strip_indices.reserve(static_cast<std::size_t>(est_pts) * 6u + render_count);
-
     std::vector<uint32_t> kept;
     kept.reserve(512);
-    uint32_t dst_p = 0;
-    uint32_t next_bucket = 0; // 0..100 -> density threshold bucket / 100.0f
-
-    constexpr uint32_t RESTART = 0xFFFFFFFFu;
-
-    for (uint32_t ci = 0; ci < render_count; ++ci) {
-        const uint32_t orig_c = guide_count + order[ci];
-        const float dk = dkey[orig_c];
-        while (next_bucket <= 100u && dk > static_cast<float>(next_bucket) * 0.01f) {
-            out.density_index_counts[next_bucket++] = static_cast<uint32_t>(out.strip_indices.size());
-        }
-
-        const uint32_t start = static_cast<uint32_t>(offsets[orig_c]);
-        const uint32_t orig_len = static_cast<uint32_t>(offsets[orig_c + 1]) - start;
-        const float fly = fkey[orig_c];
-
-        out.curves_meta[4 * ci + 0] = dk;
-        out.curves_meta[4 * ci + 1] = fly;
+    const auto decimate = [&](uint32_t orig_c, uint32_t start, uint32_t orig_len) {
         kept.clear();
         if (!need_adaptive || orig_len <= 4u) {
             kept.resize(orig_len);
@@ -839,6 +920,49 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
             const auto it = std::lower_bound(kept.begin(), kept.end(), gather);
             if (it == kept.end() || *it != gather) kept.insert(it, gather);
         }
+    };
+
+    // Count first, so resistant curves never cause the packed arrays to grow past the cap.
+    std::vector<uint32_t> lengths(order.size());
+    uint64_t decimated_total = 0;
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const uint32_t orig_c = guide_count + order[i];
+        const uint32_t start = uint32_t(offsets[orig_c]);
+        const uint32_t n = uint32_t(offsets[orig_c + 1u]) - start;
+        if (n < 2u || point_cap < 2u) continue;
+        if (need_adaptive) decimate(orig_c, start, n);
+        lengths[i] = need_adaptive ? uint32_t(kept.size()) : n;
+        decimated_total += lengths[i];
+    }
+    if (decimated_total > point_cap) {
+        thin_preview_strands(lengths, order, g.curves, guide_count, decimated_total, point_cap);
+    }
+    const auto packed_points = std::accumulate(lengths.begin(), lengths.end(), std::size_t{0});
+    const auto packed_curves = std::count_if(lengths.begin(), lengths.end(), [](uint32_t n) { return n != 0u; });
+    out.parent_pts.reserve(packed_points * 16u);
+    out.shade_pts.reserve(packed_points * 12u);
+    out.links.reserve(packed_points * 4u);
+    out.xpbd_skin_binds.reserve(packed_points * 8u);
+    out.curves_meta.resize(static_cast<std::size_t>(packed_curves) * 4u);
+    out.strip_indices.reserve(packed_points * 6u);
+
+    uint32_t ci = 0;
+    uint32_t dst_p = 0;
+    uint32_t next_bucket = 0;
+    constexpr uint32_t RESTART = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        if (lengths[i] == 0u) continue;
+        const uint32_t orig_c = guide_count + order[i];
+        const float dk = dkey[orig_c];
+        while (next_bucket <= 100u && dk > static_cast<float>(next_bucket) * 0.01f) {
+            out.density_index_counts[next_bucket++] = static_cast<uint32_t>(out.strip_indices.size());
+        }
+        const uint32_t start = uint32_t(offsets[orig_c]);
+        const uint32_t orig_len = uint32_t(offsets[orig_c + 1u]) - start;
+        const float fly = fkey[orig_c];
+        out.curves_meta[4u * ci] = dk;
+        out.curves_meta[4u * ci + 1u] = fly;
+        decimate(orig_c, start, orig_len);
         const uint32_t new_len = static_cast<uint32_t>(kept.size());
         const uint32_t dst_start = dst_p;
         const float denom = static_cast<float>(std::max(1u, orig_len - 1u));
@@ -847,10 +971,10 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
         const int32_t donor = g.curves.guide_curve_index[orig_c];
         const bool mounted = rigid_mount(g.curves, orig_c);
         const int32_t b_cid = curve_braid_cluster[orig_c];
-        const bool sculpted = b_cid >= 0 && braid_clusters[uint32_t(b_cid)].sim_gi >= 0;
+        const bool sculpted = pack_physics && b_cid >= 0 && braid_clusters[uint32_t(b_cid)].sim_gi >= 0;
         const int32_t sim_gi = sculpted
             ? braid_clusters[uint32_t(b_cid)].sim_gi
-            : (!mounted && donor >= 0 && uint32_t(donor) < guide_count ? donor_to_sim[donor] : -1);
+            : (pack_physics && !mounted && donor >= 0 && uint32_t(donor) < guide_count ? donor_to_sim[donor] : -1);
         const uint32_t c_ge = uint32_t(std::clamp(gather_end[orig_c], 0, int32_t(orig_len) - 2));
         std::vector<float> curve_cum(orig_len, 0.f);
         for (uint32_t k = 1; k < orig_len; ++k) {
@@ -999,6 +1123,7 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
         if (in_strip) {
             out.strip_indices.push_back(RESTART);
         }
+        ++ci;
     }
 
     while (next_bucket <= 100u) {
@@ -1006,10 +1131,13 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
     }
 
     out.point_count = dst_p;
-    out.curve_count = render_count;
+    out.curve_count = ci;
     out.strip_index_count = static_cast<uint32_t>(out.strip_indices.size());
 
-    // Build compact guide line-list preview in C++
+    const auto hair_bytes = (out.parent_pts.size() + out.shade_pts.size() + out.links.size() +
+        out.xpbd_skin_binds.size() + out.curves_meta.size() + out.strip_indices.size()) * 4u;
+    bytes_left -= static_cast<uint32_t>(hair_bytes);
+    // Guide lines are optional and use only the remaining packed payload budget.
     const uint32_t guide_step = std::max(1u, (guide_count + 1599u) / 1600u);
     for (uint32_t gi = 0; gi < guide_count; gi += guide_step) {
         const uint32_t a = static_cast<uint32_t>(offsets[gi]);
@@ -1018,6 +1146,8 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
         for (uint32_t p = a; p + step < b; p += step) {
             const uint32_t pn = std::min(b - 1u, p + step);
             if (rad[p] < core_thresh && rad[pn] < core_thresh) continue;
+            if (bytes_left < 6u * sizeof(float)) return GPU_PACK_OK;
+            bytes_left -= 6u * sizeof(float);
             out.guide_lines.push_back(pos[3 * p]);
             out.guide_lines.push_back(pos[3 * p + 1]);
             out.guide_lines.push_back(pos[3 * p + 2]);
@@ -1026,6 +1156,17 @@ MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, u
             out.guide_lines.push_back(pos[3 * pn + 2]);
         }
     }
+    return GPU_PACK_OK;
+} catch (const std::bad_alloc&) {
+    s->gpu = {};
+    return GPU_PACK_OOM;
+}
+
+// Preserve the original export signature for existing worker builds.
+MTG_WASM_EXPORT void mtg_wasm_pack_gpu(MtgWasmSession* s, float tip_radius_mm, uint32_t max_lossless_pts,
+                                      float world_units_per_meter, float skull_rad) {
+    mtg_wasm_pack_gpu_budgeted(s, tip_radius_mm, max_lossless_pts ? max_lossless_pts : 1'800'000u,
+                              UINT32_MAX, world_units_per_meter, skull_rad);
 }
 
 MTG_WASM_EXPORT void mtg_wasm_destroy(MtgWasmSession* s) {

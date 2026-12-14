@@ -692,7 +692,7 @@ def cmd_groom(input_path, output_path, *, formats=None, preset=None, params=None
 
 def cmd_cards(*_args, **_kwargs):
     raise CliError("cards_in_development", ExitCode.USAGE,
-                   "Hair cards generation is currently in development and not exposed in v1.0.1.",
+                   "Hair cards generation is currently in development and not exposed in v1.1.0.",
                    hint="Use `anyhair groom` or `anyhair convert --target groom`.")
 
 

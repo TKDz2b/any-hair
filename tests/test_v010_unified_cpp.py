@@ -45,8 +45,8 @@ class ContractTests(unittest.TestCase):
 
     def test_manifest(self):
         manifest = tomllib.loads((ROOT / 'addon/any_hair/blender_manifest.toml').read_text(encoding='utf-8'))
-        self.assertEqual(addon.bl_info['version'], (1, 0, 1))
-        self.assertEqual(manifest['version'], '1.0.1')
+        self.assertEqual(addon.bl_info['version'], (1, 1, 0))
+        self.assertEqual(manifest['version'], '1.1.0')
         self.assertEqual(manifest['blender_version_min'], '5.0.0')
         self.assertEqual(set(manifest['platforms']), {'linux-x64','windows-x64','macos-arm64'})
 
@@ -1019,7 +1019,7 @@ class BlenderTests(unittest.TestCase):
         self.assertTrue(path.is_file(), f'Set MTG_BLUE_GLB to the Blue plume fixture: {path}')
         bpy.ops.import_scene.gltf(filepath=str(path))
         source, = [obj for obj in bpy.context.scene.objects if obj.type == 'MESH']
-        config = GroomConfig(source_profile='TRIPO_P2', auto_budget=False, strand_count=6200, points_per_strand=32)
+        config = GroomConfig(auto_budget=False, strand_count=6200, points_per_strand=32)
         with abi.solve(bpy.context, source, None, config) as out:
             offsets = abi._view(out.curves.offsets, out.curve_count + 1).ravel()
             xyz = abi._view(out.points.positions_xyz, out.point_count, 3)

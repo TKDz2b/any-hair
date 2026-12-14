@@ -4,14 +4,14 @@ import { getLang, onLangChange, type Lang } from './i18n';
  * Native C++ / DLL core & Blender add-on version.
  * Bumping CORE_VERSION opens the full release-notes modal for returning users.
  */
-export const CORE_VERSION = '1.0.1';
+export const CORE_VERSION = '1.1.0';
 
 /**
  * WebGPU Studio frontend version using date-time (YYYY.MM.DD-HHmm).
  * Bumping WEB_VERSION alone (while CORE_VERSION stays unchanged) shows a brief
  * auto-dismissing frosted capsule at the top instead of blocking with a full modal.
  */
-export const WEB_VERSION = '2026.12.11-0001';
+export const WEB_VERSION = '2026.12.15-0550';
 
 /** Backward-compatible alias for the main core version. */
 export const APP_VERSION = CORE_VERSION;
@@ -114,27 +114,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   zh: {
     kicker: `核心更新 · v${CORE_VERSION}`,
     title: `AnyHair 核心已更新至 v${CORE_VERSION}`,
-    subtitle: '本次升级同步原生 C++20 v1.0.1 解算内核，重点修复外部上传模型的自动朝向、头顶/呆毛细节及 Maya XGen 可编辑导出：',
+    subtitle: '本次 v1.1.0 带来显存预算化 WASM/WebGPU 预览重构、64 位指针安全与着色器派发加速，并同步原生内核升级：',
     items: [
       {
-        badge: '朝向',
-        title: '修复 FRONT_AUTO 自动朝向 BVH4 漏重建问题',
-        desc: '外部上传的标准 +Z 正脸 glTF / OBJ 模型在默认 Auto 朝向下与手动指定正脸逐比特一致，彻底消除误判导致的空解算与稀疏残丝。',
+        badge: '显存',
+        title: '预算化 WASM64/32 预览打包与即时释放',
+        desc: '新增 _mtg_wasm_pack_gpu_budgeted 按显存与点数硬上限智能打包，GPU 上传完成后立即释放浏览器暂存数组，显著降低高发量 OOM 风险。',
       },
       {
-        badge: '发丝',
-        title: '悬垂低位颅顶采样与呆毛发梢双间隙修复',
-        desc: '同步 v1.0.1 原生内核，改善悬垂发束下方的头顶露头皮空洞与宽跨度呆毛回卷变拱桥问题。',
+        badge: '渲染',
+        title: '子发与 64³ Self-AO 精确派发优化',
+        desc: 'finish.wgsl 与 hairAo.wgsl 改按活跃曲线/点数与父步长直接派发，消除低效密度过滤分支，实时调节更流畅。',
       },
       {
-        badge: '导出',
-        title: '重构 Maya XGen 可编辑导出 (.zip)',
-        desc: 'Classic 输出 320 根独立 NURBS 导发（10 CV 可直接塑形）；Interactive 直连 Alembic 缓存并保留原生 Sculpt 笔刷层，内置双语指引。',
+        badge: '内核',
+        title: '原生 C++20 核心模块化与 D3D11 GPU 加速',
+        desc: '桌面插件与 CLI 同步完成模块化拆分、Windows D3D11 表面加速、发根 8mm 净空保护及 5 µm 精确三次 Bézier UE Groom 导出。',
       },
       {
-        badge: '优化',
-        title: 'OBJ 6× 顶点压缩与智能朝向排查引导',
-        desc: '非索引 OBJ 传入 WASM 前自动执行无损顶点去重并剥离冗余属性，新增极稀疏发丝告警与 ↻90° 朝向状态提示。',
+        badge: '稳定',
+        title: 'WASM64 指针规范化与堆扩容视图安全',
+        desc: '统一处理 wasm64 (bigint) / wasm32 (i32) 内存偏移与堆增长后的视图刷新，高面数 5M 模型切换更稳健。',
       },
     ],
     noticeLabel: '温馨提示',
@@ -147,27 +147,27 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
   en: {
     kicker: `Core Update · v${CORE_VERSION}`,
     title: `AnyHair Core Updated to v${CORE_VERSION}`,
-    subtitle: 'Synced with native C++20 v1.0.1, fixing Auto front-axis solving, crown/ahoge coverage, and editable Maya XGen export:',
+    subtitle: 'v1.1.0 brings budgeted WASM/WebGPU preview packing, 64-bit pointer safety, faster WGSL dispatch, and the modular C++20 core:',
     items: [
       {
-        badge: 'AUTO',
-        title: 'Fixed FRONT_AUTO BVH4 Rebuild & Leaf Cache',
-        desc: 'Standard +Z-front glTF / OBJ uploads now match explicit front-axis results bit-for-bit under default Auto, eliminating empty or sparse solves.',
+        badge: 'VRAM',
+        title: 'Budgeted WASM64/32 Preview Packing & Instant Reclaim',
+        desc: 'Added _mtg_wasm_pack_gpu_budgeted to respect strict point/VRAM budgets and immediately release staging buffers after GPU upload, reducing OOM crashes.',
       },
       {
-        badge: 'HAIR',
-        title: 'Lower Crown Bed Sampling & Dual-Clearance Ahoge Fix',
-        desc: 'Synced v1.0.1 native solver fixes for crown bald patches beneath overhangs and arched ahoge tips.',
+        badge: 'GPU',
+        title: 'Active-Stride Finish & 64³ Self-AO Shaders',
+        desc: 'Refactored finish.wgsl and hairAo.wgsl to dispatch strictly over active points and parent strides, removing redundant density branches.',
       },
       {
-        badge: 'XGEN',
-        title: 'Refactored Editable Maya XGen Bundles (.zip)',
-        desc: 'Classic exports 320 individual NURBS guide curves (10 CVs); Interactive wires directly to Alembic cache under Maya Sculpt layers with bilingual README.',
+        badge: 'CORE',
+        title: 'Modular C++20 Core, D3D11 Accel & Exact Bézier UE Export',
+        desc: 'Desktop add-on and CLI ship with Windows D3D11 surface acceleration, 8 mm Finish root clearance, and 5 µm cubic Bézier UE Groom export.',
       },
       {
-        badge: 'PERF',
-        title: '6× OBJ Vertex Compaction & Front-Axis Guidance',
-        desc: 'Deduplicates non-indexed OBJ vertices before WASM solving, adds sparse-strand warnings, and clarifies ↻90° orientation behavior.',
+        badge: 'SAFE',
+        title: 'Normalized WASM64/32 Pointers & Heap-Growth Safety',
+        desc: 'Safely handles bigint/i32 pointers and refreshed HEAP views across memory growth when switching 5M-triangle assets.',
       },
     ],
     noticeLabel: 'Note',
@@ -182,12 +182,12 @@ const CHANGELOG_COPY: Record<Lang, ReleaseCopy> = {
 const WEB_UPDATE_COPY: Record<Lang, WebUpdatePillCopy> = {
   zh: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'AnyHair v1.0.1 已上线：同步 Auto 朝向 BVH4 修复、头顶/呆毛算法优化与可编辑 XGen 导出',
+    summary: 'AnyHair v1.1.0 已上线：预算化 WASM64/WebGPU 预览打包、活跃步长着色器加速与原生内核升级',
     closeAria: '关闭 Web 更新提示',
   },
   en: {
     badge: `Web ${WEB_VERSION}`,
-    summary: 'AnyHair v1.0.1 live: Auto-front BVH4 fix, crown/ahoge polish & editable XGen export',
+    summary: 'AnyHair v1.1.0 live: budgeted WASM64/WebGPU preview packing, active-stride shaders & modular C++20 core',
     closeAria: 'Dismiss web update notice',
   },
 };

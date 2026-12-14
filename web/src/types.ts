@@ -65,7 +65,6 @@ export interface SolveParams {
   pointsPerCurve: number;
   flowPrecision: number; // 0=Auto, 1=Coarse, 2=Standard, 3=Fine
   threadMode: ThreadMode;
-  maxLosslessPts: number;
   rootRadiusMm: number;
   tipRadiusMm: number;
   volumeLoft: number;
@@ -105,6 +104,11 @@ export interface XpbdParams {
   wind: number;          // 0.0..1.5 (default 0.0)
 }
 
+export interface PreviewBudget {
+  maxPoints: number;
+  maxPackedBytes: number;
+}
+
 export interface GpuPrepacked {
   pointCount: number;
   curveCount: number;
@@ -127,12 +131,6 @@ export interface GpuPrepacked {
   xpbdGuideCount: number;
   /** 16 particles * 8 floats per fine lock guide */
   xpbdGuides: Float32Array;
-  /** number of macro hairstyle 16-particle XPBD guides (<= 48) */
-  xpbdMacroCount: number;
-  /** 16 particles * 8 floats per macro hairstyle guide */
-  xpbdMacroGuides: Float32Array;
-  /** 8 floats per fine lock guide (4 macro indices + 4 normalized Gaussian weights) */
-  xpbdMacroBinds: Float32Array;
   /** 8 floats per parent point for parallel-transport XPBD skinning */
   xpbdSkinBinds: Float32Array;
 }
@@ -141,8 +139,6 @@ export interface GroomBuffers {
   /** Total curves = guideCount + renderCount */
   guideCount: number;
   renderCount: number;
-  /** Pre-packed GPU-ready viewport buffers built in C++20 WASM */
-  gpu: GpuPrepacked;
   /** Lossless render curves (for Alembic export) */
   renderOffsets: Int32Array;        // length = renderCount + 1 (0-based into renderPoints)
   renderPointCount: number;
@@ -178,4 +174,9 @@ export interface GroomBuffers {
   elapsedMs: number;
   threadsUsed: number;
   stats: Record<string, unknown>;
+}
+
+/** The worker payload owns packed arrays only through the viewport upload. */
+export interface GroomWithPreview extends GroomBuffers {
+  gpu: GpuPrepacked;
 }

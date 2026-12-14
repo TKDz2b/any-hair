@@ -20,7 +20,7 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None
 
-VERSION = '1.0.1'
+VERSION = '1.1.0'
 ROOT = Path(__file__).resolve().parent
 ADDON = ROOT / 'addon' / 'any_hair'
 CLI_PKG = ROOT / 'anyhair'
@@ -29,7 +29,19 @@ WHEEL_TAGS = {
     'macos-arm64': 'macosx_13_0_arm64',
     'linux-x64': 'manylinux_2_17_x86_64',
 }
-SOURCES = ('spatial_and_manifold', 'flow_and_features', 'geodesic_and_clumps', 'precision_postpass', 'card_geometry', 'c_api')
+SOURCES = (
+    'spatial_and_manifold',
+    'flow_and_features',
+    'geodesic_and_clumps',
+    'strand_root_fitting',
+    'strand_rooting',
+    'precision_edits',
+    'precision_curve_refiner',
+    'precision_postpass',
+    'gpu_surface_accel_d3d11',
+    'card_geometry',
+    'c_api',
+)
 sys.path.insert(0, str(ADDON.parent))
 from any_hair.core.native_bridge import library_filename, load_cards_library, load_library
 

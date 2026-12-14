@@ -6,17 +6,17 @@ Runs **100% standalone** (zero Blender required) against the AnyHair C++20 nativ
 
 ## Installation
 
-### Option 1: Prebuilt Compiled Package (`v1.0.1`, Windows x64)
+### Option 1: Prebuilt Compiled Package (`v1.1.0`, Windows x64)
 
-Download from **[GitHub Releases (`v1.0.1`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.0.1)**:
+Download from **[GitHub Releases (`v1.1.0`)](https://github.com/baitouwuya/any-hair/releases/tag/v1.1.0)**:
 
 - **Self-contained Python Wheel** (bundles compiled `any_hair_core.dll` & `tbb12.dll`):
   ```bash
-  pip install anyhair-1.0.1-py3-none-win_amd64.whl
-  # or: uv tool install anyhair-1.0.1-py3-none-win_amd64.whl
+  pip install anyhair-1.1.0-py3-none-win_amd64.whl
+  # or: uv tool install anyhair-1.1.0-py3-none-win_amd64.whl
   anyhair doctor --json
   ```
-- **Portable Zip** (`anyhair-cli-1.0.1-windows-x64.zip`): unzip and run `anyhair.cmd doctor --json` (requires Python 3.10+ with `numpy`).
+- **Portable Zip** (`anyhair-cli-1.1.0-windows-x64.zip`): unzip and run `anyhair.cmd doctor --json` (requires Python 3.10+ with `numpy`).
 
 ### Option 2: From Source
 
